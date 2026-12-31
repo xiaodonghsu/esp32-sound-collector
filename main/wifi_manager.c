@@ -1,4 +1,5 @@
 #include "wifi_manager.h"
+#include "diagnostics.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -71,6 +72,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
     }
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        diagnostics_event("wifi_disconnected", ((wifi_event_sta_disconnected_t *)data)->reason);
         if (s_enabled) s_disconnect_reason = ((wifi_event_sta_disconnected_t *)data)->reason;
         bool was_active = s_connected || s_attempting;
         notify_state(false);
@@ -85,6 +87,7 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
             notify_state(true);
             const ip_event_got_ip_t *event = data;
             ESP_LOGI(TAG, "station connected, ip=" IPSTR, IP2STR(&event->ip_info.ip));
+            diagnostics_event("wifi_connected", ap.rssi);
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_LOST_IP && s_enabled) {
         notify_state(false);
@@ -156,6 +159,14 @@ esp_err_t wifi_manager_init(void)
     ap.ap.authmode = WIFI_AUTH_OPEN;
     ap.ap.pmf_cfg.required = false;
     ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &ap), TAG, "AP config");
+#if CONFIG_SOC_WIFI_SUPPORT_5G
+    /* Configure before start so the driver never has to downgrade AX to HT40.
+     * set_protocols takes the highest supported protocol for each band. */
+    wifi_bandwidths_t widths = {.ghz_2g = WIFI_BW20, .ghz_5g = WIFI_BW20};
+    wifi_protocols_t protocols = {.ghz_2g = WIFI_PROTOCOL_11AX, .ghz_5g = WIFI_PROTOCOL_11AX};
+    ESP_RETURN_ON_ERROR(esp_wifi_set_bandwidths(WIFI_IF_STA, &widths), TAG, "STA 20 MHz");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_protocols(WIFI_IF_STA, &protocols), TAG, "STA Wi-Fi 6");
+#endif
     ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "wifi start");
     s_ap_enabled = true;
 #if CONFIG_SOC_WIFI_SUPPORT_5G
@@ -288,6 +299,31 @@ esp_err_t wifi_manager_test_and_save_detailed(const char *ssid, const char *pass
     }
     xSemaphoreGive(s_config_lock);
     return err;
+}
+
+wifi_radio_info_t wifi_manager_radio_info(void)
+{
+    wifi_radio_info_t info = {0};
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK || !wifi_manager_frequency_mhz(ap.primary)) return info;
+    info.channel = ap.primary;
+
+    /* AP capability flags and secondary channel describe the AP, not our link. */
+    wifi_phy_mode_t mode;
+    if (esp_wifi_sta_get_negotiated_phymode(&mode) != ESP_OK) return info;
+    switch (mode) {
+    case WIFI_PHY_MODE_11B:   info.protocol = "802.11b"; break;
+    case WIFI_PHY_MODE_11G:   info.protocol = "802.11g"; break;
+    case WIFI_PHY_MODE_11A:   info.protocol = "802.11a"; break;
+    case WIFI_PHY_MODE_HT20:
+    case WIFI_PHY_MODE_HT40:  info.protocol = "802.11n"; break;
+    case WIFI_PHY_MODE_VHT20: info.protocol = "802.11ac"; break;
+    case WIFI_PHY_MODE_HE20:  info.protocol = "802.11ax"; break;
+    case WIFI_PHY_MODE_LR:    info.protocol = "LR"; return info;
+    default: return info;
+    }
+    info.bandwidth_mhz = mode == WIFI_PHY_MODE_HT40 ? 40 : 20;
+    return info;
 }
 
 unsigned wifi_manager_frequency_mhz(uint8_t channel)

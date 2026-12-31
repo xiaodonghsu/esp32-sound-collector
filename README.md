@@ -91,7 +91,17 @@ C5 初始化时配置热点切到 5 GHz 信道 36（5180 MHz）；S3 保持 2.4 
 
 设备 ID 是 Wi-Fi STA MAC 的 12 位小写十六进制字符串。MQTT Client ID 与设备 ID 相同；订阅 `to/recorder/<设备ID>`，响应到 `from/recorder/<设备ID>`。
 
-所有 MQTT 上行响应（包括 `start`、`stop`、`status`、`set` 及错误响应）统一携带当前 STA Wi-Fi 信息：`wifi-band` 为 `"2.4 GHz"` 或 `"5 GHz"`，`wifi-channel` 为信道号，`wifi-frequency-mhz` 为主信道中心频率（MHz，JSON 数字）。例如：`{"mid":"123","result":"success","wifi-band":"5 GHz","wifi-channel":36,"wifi-frequency-mhz":5180}`。未关联接入点或无法读取有效信道时，这三个字段均为 JSON `null`。信息取自消息生成时的连接快照，离线队列稍后发送时不会改写为新的连接信息。
+ESP32-C5 的 STA 在 2.4 GHz 和 5 GHz 均使用 20 MHz 信道带宽，支持最高 802.11ax（Wi-Fi 6），可与旧协议接入点协商连接。ESP32-S3 沿用原有单频配置。
+
+所有 MQTT 控制响应（包括 `status`）都携带当前 STA 连接信息。协议和带宽取自驱动实际协商的 PHY 模式，信道取自已关联的接入点。离线排队不会改变已生成的消息。未关联时无线参数为 `null`，无法读取 PHY 模式时仍保留有效的信道信息。
+
+| 控制响应 | 诊断 metrics | 含义 | 示例 |
+| --- | --- | --- | --- |
+| `wifi-protocol` | `wifi_protocol` | 协商协议 | `"802.11ax"` |
+| `wifi-bandwidth-mhz` | `wifi_bandwidth_mhz` | 信道带宽（MHz） | `20` |
+| `wifi-channel` | `wifi_channel` | 主信道号 | `36` |
+| `wifi-band` | — | 频段 | `"5 GHz"` |
+| `wifi-frequency-mhz` | — | 主信道中心频率（MHz） | `5180` |
 
 ## 无人值守断线恢复
 
@@ -145,6 +155,8 @@ idf.py -p COMx flash monitor
 
 `start` 的录音参数全部通过 `url` 的 query string 传递，MQTT JSON 不再包含顶层 `segment` 字段。`segment` 缺省为 200 ms，允许范围为 20–2000 ms；`samplerate`、`bitrate`、`channel` 的默认值分别为 16 kHz、16 bit、1（单声道），当前仅支持这些音频格式。`start` 仅在第一个 PCM binary message 成功发出后响应 `success`。
 
+`status` 响应中的 `firmware-version` 和 `firmware-build-time` 分别表示 ESP32 当前运行的固件版本和编译时间（例如 `Dec 30 2026 14:05:09`），与设备配置页一致。`recorder-version` 仍表示 XVF3800 的版本。
+
 `status` 响应包含 `recording`（当前是否录音）、`duration`（本次录音时长，整数秒）和 `segments`（本次录音成功发送的语音包数）。统计在每次 `start` 时重置，并在录音停止后保留到下一次录音开始。
 
 ```json
@@ -152,3 +164,46 @@ idf.py -p COMx flash monitor
 ```
 
 当前 XVF3800 `set` 支持 `LED_EFFECT`、`LED_BRIGHTNESS`、`LED_SPEED`、`LED_COLOR`；ESP32 参数支持 `wifi-ssid` 与 `wifi-password`（可在同一个 parameters 数组中提交）。
+
+## 系统校时与事件时间
+
+设备每次通过 Wi-Fi 获取 STA IP 后，后台通过 SNTP 向 `ntp.aliyun.com` 校时。当前配置每小时重新同步一次，成功后产生 `time_synced` 事件。网络需允许 DNS 解析和 UDP 123 出站。校时不会阻塞录音或控制命令。
+
+诊断 JSON 和 MQTT 控制响应增加 `timestamp_ms`，采用 UTC Unix 毫秒时间戳。展示北京时间时由服务端按 Asia/Shanghai 转换。示例为一条断线事件：
+
+```json
+{"type":"log","id":"3c22fb4a1b8f","uptime_ms":12500,"timestamp_ms":1767225612500,"event":"wifi_disconnected","value":200}
+```
+
+- `log` 使用事件发生时间，离线排队期间不随重连校时改变。首次校时前已排队的事件，可用本次启动的单调时钟回推。首次诊断连接后，事件和指标最多等待校时 5 秒，仍未同步时标准时间为 `null`，保留 `uptime_ms`。
+- `metrics` 使用采样时间，控制响应和 `insights` 外层使用组包时间。Insights 内部记录沿用组件时间格式。
+- `crash` 来自上次启动，无法确定崩溃发生时间时 `timestamp_ms` 为 `null`，另用 `reported_at_ms` 表示本次重启后的上报时间。
+
+## 部署诊断
+
+独立客户端 `diag-<设备ID>` 向 `mqtt://emqx-mqtt.office.uassist.cn:40012` 发布 UTF-8 JSON，主题为 `from/recorder/diag/<设备ID>`。设备 ID 沿用 12 位小写 STA MAC。控制面 MQTT 配置不影响诊断连接。当前使用明文 TCP，账号写入固件，网络侧可见凭据、设备信息和日志。请限制订阅权限并在可信网络使用。
+
+| type | 内容 | 发送方式 |
+| --- | --- | --- |
+| log | 固定事件名、设备启动后的毫秒数及 value。wifi_disconnected 为断线原因码，wifi_connected 为 RSSI，send_failed 为实际返回字节数或错误码，ring_drop_oldest / ring_full 为丢弃的音频段时长（毫秒） | 事件触发，QoS 0，内存队列最多 32 条，满时丢新事件 |
+| metrics | 内部堆可用、历史最低、最大连续块及 PSRAM 可用字节数，RSSI、录音状态、时长（秒）、成功包数、事件队列累计丢弃数 dropped 和复位原因 | 连接后及每 10 秒，QoS 0 |
+| crash | 任务名、异常 PC（十进制）、崩溃固件 ELF 哈希标识及复位原因 | 重启后读取有效 Flash 转储，联网后 QoS 1 |
+| insights | ESP Insights 元数据、启动信息、崩溃摘要、警告与错误日志、网络变量及堆和 Wi-Fi 指标 | QoS 1，连接后及每 10 秒请求发送，组件也可自行触发 |
+
+`esp_insights` 通过组件管理器引入 `esp_diagnostics` 和 `esp_diag_data_store`。组件使用 RTC 缓冲，断电可能丢失。Flash 崩溃分区沿用 64 KiB，转储过大、掉电等情况可能只有复位原因。正常情况下 Insights 收到启动报告的 PUBACK 后清除转储。请为每个发布版本保存匹配的 ELF 文件，用于地址解析。QoS 1 消息可能重复。
+
+服务端解码示例（Python，安装 `cbor2`）。固件已把 Insights 的三字节头拆出，frame 为 2 时是诊断数据，3 为元数据。
+
+```python
+import base64
+import json
+import cbor2
+
+def decode_diag(payload):
+    msg = json.loads(payload)
+    if msg["type"] == "insights":
+        msg["data"] = cbor2.loads(base64.b64decode(msg.pop("cbor_base64"), validate=True))
+    return msg
+```
+
+已有构建目录升级时，请核对本地 sdkconfig 与 sdkconfig.defaults 末尾的诊断选项，尤其是 ESP_INSIGHTS_ENABLED、ESP_COREDUMP_ENABLE_TO_FLASH 和 ESP_INSIGHTS_COREDUMP_ENABLE。旧配置会覆盖默认值。实机验收可订阅 `from/recorder/diag/+`，断开并恢复 Wi-Fi，录音时停止 WebSocket 服务，检查断线原因、失败和恢复事件。在测试板上触发一次受控崩溃，重启后核对 crash 及 insights 中的崩溃摘要。

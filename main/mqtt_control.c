@@ -1,8 +1,10 @@
 #include "mqtt_control.h"
+#include "system_time.h"
 
 #include <errno.h>
 #include <limits.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "cJSON.h"
@@ -11,10 +13,10 @@
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "esp_app_desc.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_timer.h"
-#include "esp_wifi.h"
 #include "mqtt_client.h"
 #include "app_config.h"
 #include "audio_stream.h"
@@ -52,12 +54,15 @@ static void add_wifi_radio_info(cJSON *json)
     if (!json) return;
     /* Take one association snapshot for every uplink response. These fields
      * describe message creation time, even if the outbox sends it later. */
-    wifi_ap_record_t ap;
-    unsigned frequency = esp_wifi_sta_get_ap_info(&ap) == ESP_OK ?
-                         wifi_manager_frequency_mhz(ap.primary) : 0;
+    wifi_radio_info_t radio = wifi_manager_radio_info();
+    unsigned frequency = wifi_manager_frequency_mhz(radio.channel);
+    if (radio.protocol) cJSON_AddStringToObject(json, "wifi-protocol", radio.protocol);
+    else cJSON_AddNullToObject(json, "wifi-protocol");
+    if (radio.bandwidth_mhz) cJSON_AddNumberToObject(json, "wifi-bandwidth-mhz", radio.bandwidth_mhz);
+    else cJSON_AddNullToObject(json, "wifi-bandwidth-mhz");
     if (frequency) {
         cJSON_AddStringToObject(json, "wifi-band", frequency < 2500 ? "2.4 GHz" : "5 GHz");
-        cJSON_AddNumberToObject(json, "wifi-channel", ap.primary);
+        cJSON_AddNumberToObject(json, "wifi-channel", radio.channel);
         cJSON_AddNumberToObject(json, "wifi-frequency-mhz", frequency);
     } else {
         cJSON_AddNullToObject(json, "wifi-band");
@@ -71,6 +76,9 @@ static void publish_json(cJSON *json)
     if (!json) return;
     /* Status inserts radio information alongside its other Wi-Fi fields. */
     if (!cJSON_HasObjectItem(json, "wifi-band")) add_wifi_radio_info(json);
+    int64_t timestamp = system_time_now_ms();
+    if (timestamp) cJSON_AddNumberToObject(json, "timestamp_ms", timestamp);
+    else cJSON_AddNullToObject(json, "timestamp_ms");
     char *text = cJSON_PrintUnformatted(json);
     cJSON_Delete(json);
     if (!text) return;
@@ -196,6 +204,11 @@ static void handle_status(const char *mid)
     cJSON_AddNumberToObject(j, "wifi-rssi", wifi_manager_rssi());
     cJSON_AddStringToObject(j, "wifi-mac", device_identity_id());
     cJSON_AddStringToObject(j, "wifi-ipaddr", ip);
+    const esp_app_desc_t *app = esp_app_get_description();
+    char build_time[40];
+    snprintf(build_time, sizeof(build_time), "%s %s", app->date, app->time);
+    cJSON_AddStringToObject(j, "firmware-version", app->version);
+    cJSON_AddStringToObject(j, "firmware-build-time", build_time);
     cJSON_AddStringToObject(j, "recorder-type", "XVF3800");
     cJSON_AddStringToObject(j, "recorder-version", xvf.version_valid ? xvf.version : "");
     cJSON_AddBoolToObject(j, "recording", stream.recording);

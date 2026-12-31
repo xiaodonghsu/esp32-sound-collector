@@ -1,4 +1,5 @@
 #include "audio_stream.h"
+#include "diagnostics.h"
 #include "board_pins.h"
 
 #include <stdlib.h>
@@ -10,6 +11,7 @@
 #include "freertos/task.h"
 #include "driver/i2s_std.h"
 #include "esp_check.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
@@ -36,6 +38,8 @@ static const char *TAG = "audio_stream";
 static SemaphoreHandle_t s_lock;
 static EventGroupHandle_t s_events;
 static RingbufHandle_t s_ring;
+static StaticRingbuffer_t s_ring_control;
+static uint8_t *s_ring_storage;
 static i2s_chan_handle_t s_rx;
 static esp_websocket_client_handle_t s_ws;
 static volatile bool s_running;
@@ -47,6 +51,14 @@ static bool s_callback_called;
 static int64_t s_started_at_us;
 static uint32_t s_duration;
 static uint32_t s_segments;
+
+static void delete_audio_ring(void)
+{
+    vRingbufferDelete(s_ring);
+    free(s_ring_storage);
+    s_ring = NULL;
+    s_ring_storage = NULL;
+}
 
 static uint32_t elapsed_seconds(void)
 {
@@ -77,7 +89,10 @@ static void notify_started(bool success, const char *detail)
         ctx = s_callback_ctx;
     }
     xSemaphoreGive(s_lock);
-    if (cb) cb(success, detail, ctx);
+    if (cb) {
+        diagnostics_event(detail, success);
+        cb(success, detail, ctx);
+    }
 }
 
 static void websocket_event(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -85,12 +100,15 @@ static void websocket_event(void *arg, esp_event_base_t base, int32_t id, void *
     (void)arg; (void)base; (void)data;
     if (id == WEBSOCKET_EVENT_CONNECTED) {
         ESP_LOGI(TAG, "WebSocket connected");
+        diagnostics_event("ws_connected", 0);
         xEventGroupSetBits(s_events, AUDIO_WS_CONNECTED);
     } else if (id == WEBSOCKET_EVENT_DISCONNECTED) {
         ESP_LOGW(TAG, "WebSocket disconnected; client will reconnect");
+        diagnostics_event("ws_disconnected", 0);
         xEventGroupClearBits(s_events, AUDIO_WS_CONNECTED);
     } else if (id == WEBSOCKET_EVENT_ERROR) {
         ESP_LOGW(TAG, "WebSocket transport error");
+        diagnostics_event("ws_error", 0);
     }
 }
 
@@ -163,9 +181,13 @@ static void capture_task(void *arg)
                 if (xRingbufferSend(s_ring, segment, segment_bytes, 0) != pdTRUE) {
                     size_t dropped_size = 0;
                     uint8_t *dropped = xRingbufferReceive(s_ring, &dropped_size, 0);
-                    if (dropped) vRingbufferReturnItem(s_ring, dropped);
+                    if (dropped) {
+                        vRingbufferReturnItem(s_ring, dropped);
+                        diagnostics_event("ring_drop_oldest", s_segment_ms);
+                    }
                     if (xRingbufferSend(s_ring, segment, segment_bytes, 0) != pdTRUE) {
                         ESP_LOGW(TAG, "audio ring full; dropping newest %ums segment", (unsigned)s_segment_ms);
+                        diagnostics_event("ring_full", s_segment_ms);
                     }
                 }
                 used = 0;
@@ -229,7 +251,10 @@ static void network_task(void *arg)
             if (s_segments < UINT32_MAX) s_segments++;
             xSemaphoreGive(s_lock);
             notify_started(true, "first audio segment sent");
-        } else ESP_LOGW(TAG, "audio segment send failed (%d/%u)", sent, (unsigned)size);
+        } else {
+            diagnostics_event("send_failed", sent);
+            ESP_LOGW(TAG, "audio segment send failed (%d/%u)", sent, (unsigned)size);
+        }
     }
     esp_websocket_client_stop(s_ws);
 destroy:
@@ -253,7 +278,9 @@ esp_err_t audio_stream_start(const char *url, uint32_t segment_ms,
 {
     if (!url || (strncmp(url, "ws://", 5) && strncmp(url, "wss://", 6)) ||
         strlen(url) >= sizeof(s_url) || segment_ms < 20 || segment_ms > 2000) return ESP_ERR_INVALID_ARG;
-    if (!s_running && s_ring) audio_stream_stop();
+    if (!s_running && s_ring) {
+        ESP_RETURN_ON_ERROR(audio_stream_stop(), TAG, "previous stream cleanup");
+    }
     xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_running) {
         xSemaphoreGive(s_lock);
@@ -261,38 +288,55 @@ esp_err_t audio_stream_start(const char *url, uint32_t segment_ms,
     }
     strlcpy(s_url, url, sizeof(s_url));
     s_segment_ms = segment_ms;
-    s_callback = callback;
-    s_callback_ctx = ctx;
-    s_callback_called = false;
     s_started_at_us = esp_timer_get_time();
     s_duration = 0;
     s_segments = 0;
     xEventGroupClearBits(s_events, AUDIO_EXIT_CAPTURE | AUDIO_EXIT_NETWORK | AUDIO_WS_CONNECTED);
     size_t segment_bytes = AUDIO_RATE * AUDIO_BYTES_PER_SAMPLE * segment_ms / 1000;
-    s_ring = xRingbufferCreate(segment_bytes * 10 + 256, RINGBUF_TYPE_NOSPLIT);
+    size_t ring_bytes = segment_bytes * 10 + 256;
+    s_ring_storage = heap_caps_malloc(ring_bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    bool ring_in_psram = s_ring_storage != NULL;
+    if (!ring_in_psram) {
+        s_ring_storage = heap_caps_malloc(ring_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (s_ring_storage) {
+        s_ring = xRingbufferCreateStatic(ring_bytes, RINGBUF_TYPE_NOSPLIT, s_ring_storage, &s_ring_control);
+    }
     if (!s_ring) {
+        free(s_ring_storage);
+        s_ring_storage = NULL;
         xSemaphoreGive(s_lock);
+        ESP_LOGE(TAG, "could not allocate %zu bytes for audio ring in PSRAM or internal RAM", ring_bytes);
         return ESP_ERR_NO_MEM;
     }
+    ESP_LOGI(TAG, "audio ring storage: %zu bytes in %s", ring_bytes, ring_in_psram ? "PSRAM" : "internal RAM");
     esp_err_t err = i2s_start();
     if (err != ESP_OK) {
-        vRingbufferDelete(s_ring); s_ring = NULL;
+        delete_audio_ring();
         xSemaphoreGive(s_lock);
         return err;
     }
+    s_callback = callback;
+    s_callback_ctx = ctx;
+    s_callback_called = false;
     s_running = true;
     BaseType_t network_ok = xTaskCreatePinnedToCore(network_task, "audio_ws", 6144, NULL, 6, NULL, AUDIO_NETWORK_CORE);
     if (network_ok != pdPASS) {
         s_running = false;
         i2s_channel_disable(s_rx);
         i2s_del_channel(s_rx); s_rx = NULL;
-        vRingbufferDelete(s_ring); s_ring = NULL;
+        delete_audio_ring();
+        s_callback = NULL;
+        s_callback_ctx = NULL;
         xSemaphoreGive(s_lock);
         return ESP_ERR_NO_MEM;
     }
     BaseType_t capture_ok = xTaskCreatePinnedToCore(capture_task, "audio_capture", 4096, NULL, 8, NULL, 0);
     if (capture_ok != pdPASS) {
         s_running = false;
+        // The caller handles the synchronous failure and still owns the callback context.
+        s_callback = NULL;
+        s_callback_ctx = NULL;
         xEventGroupSetBits(s_events, AUDIO_EXIT_CAPTURE);
         xSemaphoreGive(s_lock);
         audio_stream_stop();
@@ -329,11 +373,12 @@ esp_err_t audio_stream_stop(void)
         i2s_del_channel(s_rx);
         s_rx = NULL;
     }
-    if (s_ring) { vRingbufferDelete(s_ring); s_ring = NULL; }
+    if (s_ring) delete_audio_ring();
     s_callback = NULL;
     s_callback_ctx = NULL;
     xSemaphoreGive(s_lock);
     ESP_LOGI(TAG, "stream stopped");
+    diagnostics_event("stream_stopped", 0);
     return ESP_OK;
 }
 

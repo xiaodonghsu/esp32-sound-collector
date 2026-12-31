@@ -6,3 +6,4 @@
 # Dependency lock file
 dependencies.lock
 /.vscode
+/managed_components/
